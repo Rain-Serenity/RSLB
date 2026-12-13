@@ -13,7 +13,7 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
- * RSLB 主插件入口（Paper 26.2 / Folia）。
+ * RSLB 主插件入口（Paper / Folia 26.4）。
  *
  * 启动流程：
  *  1. 初始化 RSLB 核心（RSLBCore）：加载配置、语言文件、认证服务与数据库

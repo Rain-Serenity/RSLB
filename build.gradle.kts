@@ -1,8 +1,8 @@
 plugins {
     id("java-library")
     id("com.gradleup.shadow") version "9.6.1"
-    id("io.papermc.paperweight.userdev") version "2.0.0-beta.23"
-    id("xyz.jpenilla.run-paper") version "3.0.2"
+    id("io.papermc.paperweight.userdev") version "2.0.0-beta.24"
+    id("xyz.jpenilla.run-paper") version "3.1.0"
 }
 
 version = "2.1"
@@ -13,8 +13,16 @@ repositories {
     maven("https://repo.dmulloy2.net/repository/public/")
 }
 
+configurations.configureEach {
+    // Paper 26.4 的 dev-bundle 开始自带 org.geysermc.configurate:configurate-yaml:4.3.0，
+    // 该构件与 org.spongepowered:configurate-core 声明的 capability 完全相同，会与插件自带的
+    // configurate 4.2.0 产生 capability 冲突而无法解析。插件自身使用并 relocate 打包 configurate，
+    // 因此这里排除平台自带的副本，保持原有依赖与打包结构不变。
+    exclude(group = "org.geysermc.configurate")
+}
+
 dependencies {
-    paperweight.paperDevBundle("26.3.build.+")
+    paperweight.paperDevBundle("26.4.build.+")
 
     compileOnly("org.jetbrains:annotations:26.1.0")
     compileOnly("org.projectlombok:lombok:1.18.46")
@@ -26,7 +34,8 @@ dependencies {
     implementation("org.spongepowered:configurate-yaml:4.2.0")
     implementation("com.squareup.okhttp3:okhttp:5.4.0")
     implementation("com.google.code.gson:gson:2.14.0")
-    implementation("com.mojang:brigadier:1.3.11")
+    // brigadier 由服务端提供（26.4 平台自带 1.3.11），仅编译期引用，避免与平台实现冲突
+    compileOnly("com.mojang:brigadier:1.3.11")
 }
 
 java {
@@ -64,7 +73,7 @@ tasks {
     }
 
     runServer {
-        minecraftVersion("26.3")
+        minecraftVersion("26.4")
         jvmArgs("-Xms2G", "-Xmx2G")
     }
 

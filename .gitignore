@@ -24,3 +24,5 @@ replay_pid*
 /.gradle/
 /build/
 /.idea/
+# run-paper 本地测试运行目录
+/run/

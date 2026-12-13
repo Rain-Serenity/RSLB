@@ -1,6 +1,5 @@
 package com.rserene.chosen.server.login;
 
-import com.google.common.primitives.Ints;
 import com.rserene.chosen.server.RSLB;
 import com.rserene.chosen.server.auth.AuthResult;
 import com.rserene.chosen.server.auth.LoginAuthResult;
@@ -14,49 +13,55 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.math.BigInteger;
 import java.net.InetSocketAddress;
-import java.security.PrivateKey;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.Map;
-import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
-import javax.crypto.SecretKey;
 import net.minecraft.network.Connection;
 import net.minecraft.network.HandlerNames;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundChatSessionUpdatePacket;
-import net.minecraft.network.protocol.login.ClientboundHelloPacket;
+import net.minecraft.network.protocol.login.ClientboundApplyOptionsPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
-import net.minecraft.network.protocol.login.ServerboundHelloPacket;
+import net.minecraft.network.protocol.login.ConnectionOptionsPacket;
 import net.minecraft.network.protocol.login.ServerboundKeyPacket;
+import net.minecraft.network.protocol.login.ServerboundOptionsAppliedPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
-import net.minecraft.util.Crypt;
 import net.minecraft.util.SignatureValidator;
+import net.minecraft.util.crypto.PublicPeerInfo;
+import net.minecraft.util.crypto.SessionKeyExchange;
+import net.minecraft.util.crypto.SessionKeys;
+import net.minecraft.util.crypto.StreamCryptoUtils;
 import org.bukkit.Bukkit;
 
 /**
- * 纯 NMS 多 Yggdrasil 登录拦截器（Paper 26.2 / Folia）。
+ * 纯 NMS 多 Yggdrasil 登录拦截器（Paper / Folia 26.4）。
  *
- * 通过包装 ServerBootstrapAcceptor 的 ChannelInitializer，使每个新连接在
- * initChannel 内（即客户端首个数据包被处理之前）就注入登录拦截器。
- * ServerboundHelloPacket 被消费并替换为携带 shouldAuthenticate=true 的
- * 原生 ClientboundHelloPacket，强制 26.2 客户端携带会话令牌调用 joinServer。
- * ServerboundKeyPacket 被消费后用服务器密钥对解密共享密钥，得到 serverId，
- * 再经 RSLB 的 AuthHandler（hasJoined）对每个已配置的 Yggdrasil 服务校验。
- * 仅当返回 ALLOW 时，通过反射设置登录监听器的 authenticatedProfile 与
- * state = VERIFYING 恢复 vanilla 登录状态机，由原生 tick() 驱动压缩、
- * 重名检查与 LoginFinished。未认证玩家在登录阶段即被断开，无法进入游戏。
+ * 26.4 起原版登录握手由 RSA + 共享密钥的经典流程改为 X25519 会话密钥交换
+ * （SessionKeyExchange / SessionKeys）：客户端 hello 之后服务端下发
+ * ClientboundKeyPacket(salt, serverId, 公钥, shouldAuthenticate=true)，
+ * 客户端回传 ServerboundKeyPacket(客户端公钥, 完整性摘要)，双方各自结合
+ * salt 与公钥派生 AES 会话密钥与 HMAC 摘要，再经
+ * ClientboundApplyOptionsPacket(FLAG_ENCRYPTION) / ServerboundOptionsAppliedPacket
+ * 完成加密启用，最后才执行 hasJoined。
  *
- * 26.2 起 AsyncPlayerPreLoginEvent 在原版会话校验任务（$1.run）内触发，
- * 而该任务随 key 包被本插件消费而跳过，因此 ALLOW 后需反射调用
- * callPlayerPreLoginEvents 补发预登录事件（LuckPerms 等权限插件依赖它
- * 预加载数据），再恢复状态机，顺序与原版一致。
+ * 由于 shouldAuthenticate 在 26.4 已由原版固定为 true，本插件不再需要接管
+ * ServerboundHelloPacket；只接管 ServerboundKeyPacket：
+ *  - 从登录监听器取出原版创建的 SessionKeyExchange，用客户端公钥推导
+ *    SessionKeys，校验完整性摘要（防中间人篡改），并取
+ *    SessionKeys#computeKeysAuthenticationDigest 作为 hasJoined 的服务端标识；
+ *  - 交给 RSLB 的 AuthHandler 对每个已配置的 Yggdrasil 服务校验，
+ *    仅 ALLOW 时补发 AsyncPlayerPreLoginEvent、下发
+ *    ClientboundApplyOptionsPacket(FLAG_ENCRYPTION)；
+ *  - 客户端回传 ServerboundOptionsAppliedPacket 时再为连接安装 AES 编解码器，
+ *    并把登录状态置为 VERIFYING，由原版 tick() 驱动压缩、重名检查与
+ *    LoginFinished。未认证玩家在登录阶段即被断开，无法进入游戏。
  *
  * 同一拦截器贯穿到 play 阶段：按 settings.profile-key-verify 决定是否消费
  * ServerboundChatSessionUpdatePacket，跳过原版对会话公钥的签名校验，避免
@@ -71,11 +76,8 @@ public final class LoginHandler {
     private final MinecraftServer server;
     private final Map<Connection, LoginSession> sessions = new ConcurrentHashMap<>();
     private final Set<Object> wrappedAcceptors = ConcurrentHashMap.newKeySet();
-    private final Random random = new Random();
 
-    private Field channelField;
-    private Field authenticatedProfileField;
-    private Field stateField;
+    private Field sessionKeyExchangeField;
     private Method callPlayerPreLoginEventsMethod;
 
     private volatile io.papermc.paper.threadedregions.scheduler.ScheduledTask tickTask;
@@ -84,12 +86,8 @@ public final class LoginHandler {
         this.plugin = plugin;
         this.server = getMinecraftServer();
         try {
-            this.channelField = Connection.class.getDeclaredField("channel");
-            this.channelField.setAccessible(true);
-            this.authenticatedProfileField = ServerLoginPacketListenerImpl.class.getDeclaredField("authenticatedProfile");
-            this.authenticatedProfileField.setAccessible(true);
-            this.stateField = ServerLoginPacketListenerImpl.class.getDeclaredField("state");
-            this.stateField.setAccessible(true);
+            this.sessionKeyExchangeField = ServerLoginPacketListenerImpl.class.getDeclaredField("sessionKeyExchange");
+            this.sessionKeyExchangeField.setAccessible(true);
             this.callPlayerPreLoginEventsMethod =
                 ServerLoginPacketListenerImpl.class.getDeclaredMethod("callPlayerPreLoginEvents", com.mojang.authlib.GameProfile.class);
             this.callPlayerPreLoginEventsMethod.setAccessible(true);
@@ -128,7 +126,7 @@ public final class LoginHandler {
                 if (connection.isMemoryConnection()) {
                     continue;
                 }
-                Channel channel = getChannel(connection);
+                Channel channel = connection.channel;
                 if (channel == null) {
                     continue;
                 }
@@ -147,7 +145,7 @@ public final class LoginHandler {
      * each newly accepted connection gets the login interceptor installed
      * inside initChannel(), i.e. before the first packet of the client is ever
      * processed. A plain per-tick scan loses the race against local clients
-     * whose handshake + LoginStart arrive within milliseconds of connect.
+     * whose key packet arrives within milliseconds of the login start.
      */
     private void wrapAcceptors() {
         try {
@@ -231,14 +229,6 @@ public final class LoginHandler {
         }
     }
 
-    private Channel getChannel(Connection connection) {
-        try {
-            return (Channel) this.channelField.get(connection);
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
     private final class Interceptor extends ChannelInboundHandlerAdapter {
         private final Connection connection;
 
@@ -248,15 +238,17 @@ public final class LoginHandler {
 
         @Override
         public void channelRead(ChannelHandlerContext ctx, Object msg) {
-            if (msg instanceof ServerboundHelloPacket packet) {
-                handleHello(packet);
-                return;
-            }
+            // 26.4：ServerboundHelloPacket 交还原版处理，由原版创建
+            // SessionKeyExchange 并下发 ClientboundKeyPacket(shouldAuthenticate=true)。
             if (msg instanceof ServerboundKeyPacket packet) {
-                handleKey(packet);
-                return;
-            }
-            if (msg instanceof ServerboundChatSessionUpdatePacket packet) {
+                if (handleKey(packet)) {
+                    return;
+                }
+            } else if (msg instanceof ServerboundOptionsAppliedPacket packet) {
+                if (handleOptionsApplied(packet)) {
+                    return;
+                }
+            } else if (msg instanceof ServerboundChatSessionUpdatePacket packet) {
                 if (shouldDropChatSession(packet)) {
                     return;
                 }
@@ -270,46 +262,94 @@ public final class LoginHandler {
             ctx.fireChannelInactive();
         }
 
-        private void handleHello(ServerboundHelloPacket packet) {
-            if (sessions.containsKey(this.connection)) {
-                return;
+        /**
+         * 接管 ServerboundKeyPacket：用原版协商中的 SessionKeyExchange 推导会话密钥，
+         * 校验客户端回传的完整性摘要，并把 hasJoined 用的会话标识交给 RSLB 认证。
+         *
+         * @return true 表示该数据包已被本插件消费，不再交给原版处理
+         */
+        private boolean handleKey(ServerboundKeyPacket packet) {
+            Object listener = this.connection.getPacketListener();
+            if (!(listener instanceof ServerLoginPacketListenerImpl loginListener)) {
+                return false;
             }
-            String username = packet.name();
-            byte[] challenge = Ints.toByteArray(random.nextInt());
-            LoginSession session = new LoginSession(username, getIp(), challenge);
-            sessions.put(this.connection, session);
-            byte[] publicKey = server.getKeyPair().getPublic().getEncoded();
-            this.connection.send(new ClientboundHelloPacket("", publicKey, challenge, true));
-            plugin.logDebug(
-                "Intercepted login start from " + username + " [" + session.getIp() + "], sent encrypted auth request (shouldAuthenticate=true)"
-            );
-        }
-
-        private void handleKey(ServerboundKeyPacket packet) {
-            LoginSession session = sessions.remove(this.connection);
-            if (session == null) {
-                plugin.getLogger().warning("Received key packet without a login session");
-                return;
+            if (loginListener.state != ServerLoginPacketListenerImpl.State.KEY) {
+                // 非 26.4 标准握手（如代理转发场景），交还原版处理
+                return false;
+            }
+            String username = loginListener.requestedUsername;
+            SessionKeyExchange exchange = readSessionKeyExchange(loginListener);
+            if (username == null || exchange == null) {
+                plugin.logDebug("Key packet received without a negotiated session key exchange, handing back to vanilla");
+                return false;
             }
             try {
-                PrivateKey privateKey = server.getKeyPair().getPrivate();
-                if (!packet.isChallengeValid(session.getChallenge(), privateKey)) {
-                    plugin.getLogger().warning("Challenge verification failed for " + session.getUsername());
-                    kick(session, "验证失败，请重新连接");
-                    return;
+                SessionKeys sessionKeys = exchange.createSessionKeys(new PublicPeerInfo(packet.clientKey(), username));
+                byte[] integrityDigest = sessionKeys.computeIntegrityDigest();
+                if (!MessageDigest.isEqual(integrityDigest, packet.signature())) {
+                    plugin.getLogger().warning("Session integrity check failed for " + username + ", possibly a tampered handshake");
+                    kick(username, "验证失败，请重新连接");
+                    return true;
                 }
-                SecretKey secretKey = packet.getSecretKey(privateKey);
-                String serverId = new BigInteger(Crypt.digestData("", server.getKeyPair().getPublic(), secretKey)).toString(16);
-                this.connection.setEncryptionKey(secretKey);
-                plugin.logDebug("Encryption enabled for " + session.getUsername() + ", serverId=" + serverId);
-                authAsync(session, serverId);
+                LoginSession session = new LoginSession(username, getIp());
+                StreamCryptoUtils.IVPair ivPair = new StreamCryptoUtils.IVGenerator(integrityDigest).generatePair();
+                session.setSessionKeys(sessionKeys);
+                session.setIvPair(ivPair);
+                session.setServerId(sessionKeys.computeKeysAuthenticationDigest());
+                sessions.put(this.connection, session);
+                clearSessionKeyExchange(loginListener);
+                loginListener.state = ServerLoginPacketListenerImpl.State.AUTHENTICATING;
+                plugin.logDebug(
+                    "Verified session key exchange for " + username + ", serverId=" + session.getServerId()
+                );
+                authAsync(session);
+                return true;
             } catch (Exception e) {
-                plugin.getLogger().log(Level.SEVERE,"Failed to process key packet for " + session.getUsername(), e);
-                kick(session, "认证过程发生错误，请重试");
+                plugin.getLogger().log(Level.SEVERE, "Failed to process key packet for " + username, e);
+                kick(username, "认证过程发生错误，请重试");
+                return true;
             }
         }
 
-        private void authAsync(LoginSession session, String serverId) {
+        /**
+         * 客户端确认已按 ClientboundApplyOptionsPacket 准备加密后，为连接安装
+         * AES 编解码器，并把登录状态推进到 VERIFYING 交还原版状态机。
+         *
+         * @return true 表示该数据包已被本插件消费
+         */
+        private boolean handleOptionsApplied(ServerboundOptionsAppliedPacket packet) {
+            LoginSession session = sessions.get(this.connection);
+            if (session == null) {
+                return false;
+            }
+            SessionKeys sessionKeys = session.getSessionKeys();
+            StreamCryptoUtils.IVPair ivPair = session.getIvPair();
+            if (sessionKeys == null || ivPair == null) {
+                return false;
+            }
+            Object listener = this.connection.getPacketListener();
+            if (!(listener instanceof ServerLoginPacketListenerImpl loginListener)) {
+                return false;
+            }
+            try {
+                this.connection.setEncryptionKey(
+                    sessionKeys.inboundStreamKey(SessionKeyExchange.DEFAULT_SERVER_SIDE),
+                    ivPair.clientToServer(),
+                    sessionKeys.outboundStreamKey(SessionKeyExchange.DEFAULT_SERVER_SIDE),
+                    ivPair.serverToClient()
+                );
+                session.clearKeys();
+                loginListener.state = ServerLoginPacketListenerImpl.State.VERIFYING;
+                plugin.logDebug("Encryption enabled for " + session.getUsername());
+            } catch (Exception e) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to enable encryption for " + session.getUsername(), e);
+                kick(session.getUsername(), "认证过程发生错误，请重试");
+            }
+            return true;
+        }
+
+        private void authAsync(LoginSession session) {
+            final String serverId = session.getServerId();
             new Thread(() -> {
                 try {
                     LoginAuthResult authResult = (LoginAuthResult) plugin.getCoreAPI().getAuthHandler().auth(session.getUsername(), serverId, session.getIp());
@@ -327,45 +367,45 @@ public final class LoginHandler {
                         try {
                             mojangProfile = firePlayerPreLoginEvents(loginListener, mojangProfile);
                         } catch (Exception e) {
-                            plugin.getLogger().log(Level.SEVERE,"Failed to fire pre-login events for " + session.getUsername(), e);
-                            kick(session, "认证过程发生错误，请重试");
+                            plugin.getLogger().log(Level.SEVERE, "Failed to fire pre-login events for " + session.getUsername(), e);
+                            kick(session.getUsername(), "认证过程发生错误，请重试");
                             return;
                         }
                         plugin.logDebug(
                             "Authenticated " + session.getUsername() + " -> " + mojangProfile.id() + " via RSLB"
                         );
-                        final com.mojang.authlib.GameProfile acceptedProfile = mojangProfile;
-                        Bukkit.getGlobalRegionScheduler().run(plugin, task -> completeLogin(acceptedProfile));
+                        completeLogin(loginListener, mojangProfile);
                     } else {
                         String reason = authResult.getKickMessage();
                         com.rserene.chosen.server.util.MessageUtil.sendLegacy(Bukkit.getConsoleSender(), reason);
-                        kick(session, reason);
+                        kick(session.getUsername(), reason);
                     }
                 } catch (Exception e) {
-                    plugin.getLogger().log(Level.SEVERE,"Auth error for " + session.getUsername(), e);
-                    kick(session, "认证过程发生错误，请重试");
+                    plugin.getLogger().log(Level.SEVERE, "Auth error for " + session.getUsername(), e);
+                    kick(session.getUsername(), "认证过程发生错误，请重试");
                 }
             }, "RSLB Auth #" + AUTH_THREAD_ID.incrementAndGet()).start();
         }
 
-        private void completeLogin(com.mojang.authlib.GameProfile profile) {
-            Object listener = this.connection.getPacketListener();
-            if (!(listener instanceof ServerLoginPacketListenerImpl loginListener)) {
-                plugin.getLogger().warning("Packet listener is not a login listener: " + listener);
-                return;
-            }
+        /**
+         * 认证通过后进入 26.4 的加密启用阶段：写入 resolvedUserProfile，
+         * 下发 ClientboundApplyOptionsPacket(FLAG_ENCRYPTION)，
+         * 等客户端回传 ServerboundOptionsAppliedPacket 后由 handleOptionsApplied 收尾。
+         */
+        private void completeLogin(ServerLoginPacketListenerImpl loginListener, com.mojang.authlib.GameProfile profile) {
             try {
-                authenticatedProfileField.set(loginListener, profile);
-                stateField.set(loginListener, Enum.valueOf((Class<Enum>) stateField.getType(), "VERIFYING"));
+                loginListener.resolvedUserProfile = profile;
+                loginListener.state = ServerLoginPacketListenerImpl.State.APPLYING_ENCRYPTION;
+                this.connection.send(new ClientboundApplyOptionsPacket(ConnectionOptionsPacket.FLAG_ENCRYPTION));
                 plugin.logDebug(
-                    "Login for " + profile.name() + " [" + profile.id() + "] handed to vanilla login state machine"
+                    "Login for " + profile.name() + " [" + profile.id() + "] handed to vanilla encryption setup"
                 );
             } catch (Exception e) {
-                plugin.getLogger().log(Level.SEVERE,"Failed to set login listener state for " + profile.name(), e);
+                plugin.getLogger().log(Level.SEVERE, "Failed to set login listener state for " + profile.name(), e);
             }
         }
 
-        private void kick(LoginSession session, String message) {
+        private void kick(String username, String message) {
             try {
                 Component reason = Component.literal(
                     message.replaceAll("&([0-9a-fk-or])", "\u00a7$1")
@@ -373,7 +413,7 @@ public final class LoginHandler {
                 this.connection.send(new ClientboundLoginDisconnectPacket(reason));
                 this.connection.disconnect(reason);
             } catch (Exception e) {
-                plugin.getLogger().log(Level.SEVERE,"Failed to kick " + session.getUsername(), e);
+                plugin.getLogger().log(Level.SEVERE, "Failed to kick " + username, e);
             }
         }
 
@@ -425,6 +465,22 @@ public final class LoginHandler {
                 return config != null && config.isProfileKeyVerify();
             }
             return false;
+        }
+    }
+
+    private SessionKeyExchange readSessionKeyExchange(ServerLoginPacketListenerImpl loginListener) {
+        try {
+            return (SessionKeyExchange) this.sessionKeyExchangeField.get(loginListener);
+        } catch (Exception e) {
+            plugin.logDebug("Failed to read session key exchange: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void clearSessionKeyExchange(ServerLoginPacketListenerImpl loginListener) {
+        try {
+            this.sessionKeyExchangeField.set(loginListener, null);
+        } catch (Exception ignored) {
         }
     }
 

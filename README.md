@@ -30,11 +30,14 @@
 | 服务端  | **Paper 系核心**: Paper / Folia 及其分叉（如 Purpur、Lophine） |
 | Java | 运行时 Java 25+                                        |
 
-目前支持的 Minecraft 版本: **26.2**、**26.3**
+目前支持的 Minecraft 版本: **26.4**（26.4 起原版登录握手改为 X25519 会话密钥交换，旧版本请使用对应分支）
 
 > **`server.properties` 必配项**：
 > - `online-mode=true`：插件在 netty 层接管会话验证，所有玩家必须经插件认证后才能进入游戏；
 > - `enforce-secure-profile=false`：否则外置登录（如 LittleSkin）玩家会被服务端以"安全档案校验失败"强制踢出。
+>
+> 注意：26.4 的 hasJoined 会话标识已从经典 MD5 摘要改为 HMAC 派生的 Base32 摘要，
+> 认证服务提供方（如 LittleSkin）需同步支持该协议，否则登录会返回"无效的会话"。
 
 ## 下载稳定版（GitHub Releases）
 
