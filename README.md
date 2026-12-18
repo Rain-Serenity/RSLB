@@ -30,7 +30,7 @@
 | 服务端  | **Paper 系核心**: Paper / Folia 及其分叉（如 Purpur、Lophine） |
 | Java | 运行时 Java 25+                                        |
 
-目前支持的 Minecraft 版本: **26.4**（26.4 起原版登录握手改为 X25519 会话密钥交换，旧版本请使用对应分支）
+目前支持的 Minecraft 版本: **26.4**、**26.4.1**（26.4 起原版登录握手改为 X25519 会话密钥交换，旧版本请使用对应分支）
 
 > **`server.properties` 必配项**：
 > - `online-mode=true`：插件在 netty 层接管会话验证，所有玩家必须经插件认证后才能进入游戏；
@@ -38,6 +38,11 @@
 >
 > 注意：26.4 的 hasJoined 会话标识已从经典 MD5 摘要改为 HMAC 派生的 Base32 摘要，
 > 认证服务提供方（如 LittleSkin）需同步支持该协议，否则登录会返回"无效的会话"。
+>
+> **关于 ViaVersion / ViaBackwards 跨版本**：插件通过自己的 hasJoined 请求校验会话，
+> 不经过服务端自带的 SessionService，因此 ViaBackwards 为低版本客户端（<26.4）做的
+> 会话校验重定向不会生效：这类客户端注册的是经典 SHA-1 会话哈希，而插件查询的是 26.4 新摘要，
+> 会在登录阶段被拒绝（"无效的会话"）。26.4 客户端经 Via 连接 26.4.1 服务端则不受影响。
 
 ## 下载稳定版（GitHub Releases）
 

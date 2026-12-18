@@ -5,7 +5,7 @@ plugins {
     id("xyz.jpenilla.run-paper") version "3.1.0"
 }
 
-version = "2.1"
+version = "2.2"
 
 repositories {
     mavenCentral()
@@ -14,7 +14,7 @@ repositories {
 }
 
 configurations.configureEach {
-    // Paper 26.4 的 dev-bundle 开始自带 org.geysermc.configurate:configurate-yaml:4.3.0，
+    // Paper 26.4 / 26.4.1 的 dev-bundle 自带 org.geysermc.configurate:configurate-yaml:4.3.0，
     // 该构件与 org.spongepowered:configurate-core 声明的 capability 完全相同，会与插件自带的
     // configurate 4.2.0 产生 capability 冲突而无法解析。插件自身使用并 relocate 打包 configurate，
     // 因此这里排除平台自带的副本，保持原有依赖与打包结构不变。
@@ -22,7 +22,7 @@ configurations.configureEach {
 }
 
 dependencies {
-    paperweight.paperDevBundle("26.4.build.+")
+    paperweight.paperDevBundle("26.4.1.build.+")
 
     compileOnly("org.jetbrains:annotations:26.1.0")
     compileOnly("org.projectlombok:lombok:1.18.46")
@@ -73,7 +73,7 @@ tasks {
     }
 
     runServer {
-        minecraftVersion("26.4")
+        minecraftVersion("26.4.1")
         jvmArgs("-Xms2G", "-Xmx2G")
     }
 

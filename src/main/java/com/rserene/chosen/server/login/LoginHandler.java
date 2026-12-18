@@ -41,7 +41,7 @@ import net.minecraft.util.crypto.StreamCryptoUtils;
 import org.bukkit.Bukkit;
 
 /**
- * 纯 NMS 多 Yggdrasil 登录拦截器（Paper / Folia 26.4）。
+ * 纯 NMS 多 Yggdrasil 登录拦截器（Paper / Folia 26.4 / 26.4.1）。
  *
  * 26.4 起原版登录握手由 RSA + 共享密钥的经典流程改为 X25519 会话密钥交换
  * （SessionKeyExchange / SessionKeys）：客户端 hello 之后服务端下发
